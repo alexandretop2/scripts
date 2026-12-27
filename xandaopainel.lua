@@ -1,16 +1,17 @@
 --[[
     ═══════════════════════════════════════════
     ⚡ PAINEL DO XANDÃO
-    Nitro • Pulo • Gravidade • Aderência • FOV • Fumaça • Limitador • Configs
+    Nitro • Pulo • Aderência • FOV • Fumaça • Limitador • Marchas • Configs
     ───────────────────────────────────────────
     Desenvolvedor: Xandão
-    Versão: 1.6 | Público
+    Versão: 1.7 | Público
     ═══════════════════════════════════════════
 ]]
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
+local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end) and game:GetService("VirtualInputManager") or nil
 local player = Players.LocalPlayer
 local playerGui = player:WaitForChild("PlayerGui")
 
@@ -64,9 +65,24 @@ local maxSpeedKmh = 100 -- Valor padrão em KM/H
 local STUDS_TO_KMH = 1.09728
 local limiterConn = nil
 
-local ORIGINAL_GRAVITY = workspace.Gravity
-local currentGravity = workspace.Gravity
-local gravityLockConn = nil
+-- Variáveis de Câmbio / Auto-Manual para Curvas
+local autoGearEnabled = false
+local autoGearMaxGears = 8
+local autoGearCurrentGear = 1
+local autoGearShiftUpKey = Enum.KeyCode.E
+local autoGearShiftDownKey = Enum.KeyCode.Q
+local autoGearModeKey = Enum.KeyCode.M -- opcional, se o jogo alternar Auto/Manual por tecla
+local autoGearToggleManualOnEnable = true
+local autoGearCooldown = 0.20
+local autoGearDownBonus = 16 -- antecipa redução mesmo com RPM alto (TCS/ABS)
+local autoGearSlipBonus = 14 -- ajuda a descer marcha na entrada/meio de curva
+local autoGearUpshiftTable = { 75, 115, 150, 185, 220, 255, 290, 999 }
+local autoGearDownshiftTable = { 0, 58, 96, 130, 162, 195, 228, 260 }
+local autoGearConn = nil
+local lastGearShiftTime = 0
+local lastForwardSpeedKmh = 0
+local gearManualSwitched = false
+
 
 local currentFriction = 1.0
 local adhesionEnabled = false
@@ -141,7 +157,7 @@ floatingGui.IgnoreGuiInset = true
 floatingGui.Parent = playerGui
 
 -- ─────────────────────────────────────────────
--- 2. VEÍCULO E FUMAÇA
+-- 2. VEÍCULO, FUMAÇA E CÂMBIO
 -- ─────────────────────────────────────────────
 local function getVehicleRoot()
     local char = player.Character
@@ -168,6 +184,172 @@ local function getCarModel()
         current = current.Parent
     end
     return root:FindFirstAncestorOfClass("Model") or root.Parent
+end
+
+local function sendKeyTap(keyCode)
+    if not VirtualInputManager or not keyCode then return end
+    pcall(function()
+        VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+        task.delay(0.03, function()
+            pcall(function()
+                VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+            end)
+        end)
+    end)
+end
+
+local function trySetCarManualMode(enableManual)
+    local car = getCarModel()
+    if car then
+        pcall(function()
+            for _, name in ipairs({ "Manual", "ManualMode", "IsManual", "ManualGear" }) do
+                local attr = car:GetAttribute(name)
+                if type(attr) == "boolean" then
+                    car:SetAttribute(name, enableManual)
+                end
+            end
+            for _, inst in ipairs(car:GetDescendants()) do
+                if inst:IsA("BoolValue") then
+                    local lower = inst.Name:lower()
+                    if lower:find("manual") or lower:find("auto") then
+                        if lower:find("auto") then
+                            inst.Value = not enableManual
+                        else
+                            inst.Value = enableManual
+                        end
+                    end
+                end
+            end
+        end)
+    end
+
+    if autoGearToggleManualOnEnable and autoGearModeKey then
+        if enableManual and not gearManualSwitched then
+            sendKeyTap(autoGearModeKey)
+            gearManualSwitched = true
+        elseif not enableManual and gearManualSwitched then
+            sendKeyTap(autoGearModeKey)
+            gearManualSwitched = false
+        end
+    end
+end
+
+local function detectCarGear()
+    local car = getCarModel()
+    if car then
+        for _, name in ipairs({ "Gear", "CurrentGear", "Marcha" }) do
+            local attr = car:GetAttribute(name)
+            if type(attr) == "number" and attr >= 1 then
+                return math.clamp(math.floor(attr), 1, autoGearMaxGears)
+            end
+        end
+        for _, desc in ipairs(car:GetDescendants()) do
+            if desc:IsA("IntValue") or desc:IsA("NumberValue") then
+                local lower = desc.Name:lower()
+                if lower == "gear" or lower == "currentgear" or lower == "marcha" then
+                    if desc.Value >= 1 then
+                        return math.clamp(math.floor(desc.Value), 1, autoGearMaxGears)
+                    end
+                end
+            end
+        end
+    end
+    return math.clamp(autoGearCurrentGear, 1, autoGearMaxGears)
+end
+
+local function shiftGear(direction)
+    local now = os.clock()
+    if now - lastGearShiftTime < autoGearCooldown then
+        return
+    end
+    local current = detectCarGear()
+    if direction == "Down" then
+        if current <= 1 then return end
+        lastGearShiftTime = now
+        autoGearCurrentGear = current - 1
+        sendKeyTap(autoGearShiftDownKey)
+    elseif direction == "Up" then
+        if current >= autoGearMaxGears then return end
+        lastGearShiftTime = now
+        autoGearCurrentGear = current + 1
+        sendKeyTap(autoGearShiftUpKey)
+    end
+end
+
+local function computeTargetGear(speedKmh, lateralKmh, decelKmhPerSec)
+    local gear = detectCarGear()
+    local brakingOrCornering = (decelKmhPerSec > 18) or (lateralKmh > 14)
+
+    local downBonus = 0
+    if decelKmhPerSec > 18 then downBonus += autoGearDownBonus end
+    if lateralKmh > 12 then downBonus += autoGearSlipBonus end
+
+    while gear > 1 do
+        local threshold = (autoGearDownshiftTable[gear] or 0) + downBonus
+        if speedKmh < threshold then
+            gear -= 1
+        else
+            break
+        end
+    end
+
+    if not brakingOrCornering then
+        while gear < autoGearMaxGears do
+            local upThreshold = autoGearUpshiftTable[gear] or 999
+            if speedKmh > upThreshold then
+                gear += 1
+            else
+                break
+            end
+        end
+    end
+
+    return math.clamp(gear, 1, autoGearMaxGears)
+end
+
+local function stopAutoGear()
+    autoGearEnabled = false
+    if autoGearConn then
+        autoGearConn:Disconnect()
+        autoGearConn = nil
+    end
+    lastForwardSpeedKmh = 0
+    trySetCarManualMode(false)
+end
+
+local function startAutoGear()
+    if autoGearConn then
+        autoGearConn:Disconnect()
+        autoGearConn = nil
+    end
+    autoGearEnabled = true
+    autoGearCurrentGear = detectCarGear()
+    lastForwardSpeedKmh = 0
+    trySetCarManualMode(true)
+
+    autoGearConn = RunService.Heartbeat:Connect(function(dt)
+        if not autoGearEnabled then return end
+        local root = getVehicleRoot()
+        if not root then
+            lastForwardSpeedKmh = 0
+            return
+        end
+
+        local vel = root.AssemblyLinearVelocity
+        local forwardSpeedKmh = math.max(0, vel:Dot(root.CFrame.LookVector) * STUDS_TO_KMH)
+        local lateralSpeedKmh = math.abs(vel:Dot(root.CFrame.RightVector) * STUDS_TO_KMH)
+        local decel = dt > 0 and ((lastForwardSpeedKmh - forwardSpeedKmh) / dt) or 0
+        lastForwardSpeedKmh = forwardSpeedKmh
+
+        local current = detectCarGear()
+        local target = computeTargetGear(forwardSpeedKmh, lateralSpeedKmh, decel)
+
+        if target < current then
+            shiftGear("Down")
+        elseif target > current then
+            shiftGear("Up")
+        end
+    end)
 end
 
 local function getWheels()
@@ -232,7 +414,7 @@ local function applySmokeSettings()
         pe.Speed = NumberRange.new(smokeSpeed)
         pe.Rate = smokeRate
         pe.Transparency = NumberSequence.new(smokeTransparency)
-        pe.Size = NumberSequence.new(smokeSize)
+        pe.Size = NumberRange.new(smokeSize)
         pe.Lifetime = NumberRange.new(smokeLifetime)
         pe.RotSpeed = NumberRange.new(smokeRotSpeed)
         pe.Color = colorSeq
@@ -380,15 +562,6 @@ local function stopSpeedLimiter()
     end
 end
 
-local function startGravityLock()
-    if gravityLockConn then return end
-    gravityLockConn = RunService.Heartbeat:Connect(function()
-        if workspace.Gravity ~= currentGravity then
-            workspace.Gravity = currentGravity
-        end
-    end)
-end
-
 local function applyFrictionToWheels(friction)
     local wheels = getWheels()
     if #wheels == 0 then return 0 end
@@ -532,7 +705,6 @@ local function getCurrentSettings()
         nitroForce = BOOST_FORCE,
         nitroDirection = nitroDirection,
         jumpForce = JUMP_FORCE,
-        gravity = currentGravity,
         friction = currentFriction,
         adhesionEnabled = adhesionEnabled,
         fov = currentFOV,
@@ -559,6 +731,16 @@ local function getCurrentSettings()
         -- Limiter Configs
         speedLimiterEnabled = speedLimiterEnabled,
         maxSpeedKmh = maxSpeedKmh,
+        -- AutoGear Configs
+        autoGearEnabled = autoGearEnabled,
+        autoGearMaxGears = autoGearMaxGears,
+        autoGearCooldown = autoGearCooldown,
+        autoGearDownBonus = autoGearDownBonus,
+        autoGearSlipBonus = autoGearSlipBonus,
+        autoGearToggleManualOnEnable = autoGearToggleManualOnEnable,
+        autoGearShiftUpKey = autoGearShiftUpKey.Name,
+        autoGearShiftDownKey = autoGearShiftDownKey.Name,
+        autoGearModeKey = autoGearModeKey.Name,
     }
 end
 
@@ -567,8 +749,6 @@ local function applySettings(data)
     BOOST_FORCE = tonumber(data.nitroForce) or BOOST_FORCE
     if data.nitroDirection then nitroDirection = data.nitroDirection end
     JUMP_FORCE = tonumber(data.jumpForce) or JUMP_FORCE
-    currentGravity = tonumber(data.gravity) or currentGravity
-    workspace.Gravity = currentGravity
     currentFriction = math.clamp(tonumber(data.friction) or currentFriction, 0, 4)
     adhesionEnabled = data.adhesionEnabled == true
     if data.fov then applyFOV(data.fov) end
@@ -595,10 +775,20 @@ local function applySettings(data)
     speedLimiterEnabled = data.speedLimiterEnabled == true
     maxSpeedKmh = tonumber(data.maxSpeedKmh) or maxSpeedKmh
 
+    -- AutoGear
+    autoGearMaxGears = math.clamp(tonumber(data.autoGearMaxGears) or autoGearMaxGears, 2, 12)
+    autoGearCooldown = math.clamp(tonumber(data.autoGearCooldown) or autoGearCooldown, 0.05, 1.5)
+    autoGearDownBonus = tonumber(data.autoGearDownBonus) or autoGearDownBonus
+    autoGearSlipBonus = tonumber(data.autoGearSlipBonus) or autoGearSlipBonus
+    autoGearToggleManualOnEnable = data.autoGearToggleManualOnEnable ~= false
+
     pcall(function()
         if data.nitroKey and Enum.KeyCode[data.nitroKey] then nitroKey = Enum.KeyCode[data.nitroKey] end
         if data.jumpKey and Enum.KeyCode[data.jumpKey] then jumpKey = Enum.KeyCode[data.jumpKey] end
         if data.menuKey and Enum.KeyCode[data.menuKey] then menuKey = Enum.KeyCode[data.menuKey] end
+        if data.autoGearShiftUpKey and Enum.KeyCode[data.autoGearShiftUpKey] then autoGearShiftUpKey = Enum.KeyCode[data.autoGearShiftUpKey] end
+        if data.autoGearShiftDownKey and Enum.KeyCode[data.autoGearShiftDownKey] then autoGearShiftDownKey = Enum.KeyCode[data.autoGearShiftDownKey] end
+        if data.autoGearModeKey and Enum.KeyCode[data.autoGearModeKey] then autoGearModeKey = Enum.KeyCode[data.autoGearModeKey] end
     end)
     applyNitroColors()
     applySmokeSettings()
@@ -615,6 +805,12 @@ local function applySettings(data)
     else
         stopAdhesionLock()
         restoreWheelPhysics()
+    end
+
+    if data.autoGearEnabled == true then
+        startAutoGear()
+    else
+        stopAutoGear()
     end
     return true
 end
@@ -772,6 +968,62 @@ LimiterTab:CreateButton({
    end,
 })
 
+-- ABA CÂMBIO / AUTO-MANUAL
+local GearTab = Window:CreateTab("⚙️ Câmbio", 4483362458)
+GearTab:CreateSection("Auto-Manual para Curvas")
+ui.autoGearToggle = GearTab:CreateToggle({
+   Name = "Marcha Automática (Modo Manual)", CurrentValue = false, Flag = "AutoGearEnabled",
+   Callback = function(Value)
+      if Value then
+         startAutoGear()
+      else
+         stopAutoGear()
+      end
+   end,
+})
+ui.autoGearManualKeyToggle = GearTab:CreateToggle({
+   Name = "Alternar Auto/Manual por Tecla ao Ativar", CurrentValue = true, Flag = "AutoGearManualKey",
+   Callback = function(Value)
+      autoGearToggleManualOnEnable = Value
+   end,
+})
+
+GearTab:CreateSection("Agressividade (TCS / ABS)")
+ui.autoGearDownSlider = GearTab:CreateSlider({
+   Name = "Antecipar Redução em Frenagem", Range = {0, 40}, Increment = 2, Suffix = " km/h",
+   CurrentValue = autoGearDownBonus, Flag = "AutoGearDownBonus",
+   Callback = function(Value) autoGearDownBonus = Value end,
+})
+ui.autoGearSlipSlider = GearTab:CreateSlider({
+   Name = "Antecipar Redução em Curva", Range = {0, 35}, Increment = 1, Suffix = " km/h",
+   CurrentValue = autoGearSlipBonus, Flag = "AutoGearSlipBonus",
+   Callback = function(Value) autoGearSlipBonus = Value end,
+})
+ui.autoGearCooldownSlider = GearTab:CreateSlider({
+   Name = "Intervalo Mínimo Entre Trocas", Range = {0.08, 0.60}, Increment = 0.02, Suffix = " s",
+   CurrentValue = autoGearCooldown, Flag = "AutoGearCooldown",
+   Callback = function(Value) autoGearCooldown = Value end,
+})
+ui.autoGearMaxSlider = GearTab:CreateSlider({
+   Name = "Máximo de Marchas", Range = {4, 10}, Increment = 1, Suffix = "x",
+   CurrentValue = autoGearMaxGears, Flag = "AutoGearMaxGears",
+   Callback = function(Value) autoGearMaxGears = Value end,
+})
+
+GearTab:CreateSection("Teclas do Câmbio")
+GearTab:CreateButton({
+   Name = "⬆️ Subir Marcha: [" .. autoGearShiftUpKey.Name .. "]",
+   Callback = function() isBindingKey = true bindingType = "gearUp" end,
+})
+GearTab:CreateButton({
+   Name = "⬇️ Descer Marcha: [" .. autoGearShiftDownKey.Name .. "]",
+   Callback = function() isBindingKey = true bindingType = "gearDown" end,
+})
+GearTab:CreateButton({
+   Name = "🔀 Tecla Auto/Manual: [" .. autoGearModeKey.Name .. "]",
+   Callback = function() isBindingKey = true bindingType = "gearMode" end,
+})
+
 -- ABA FUMAÇA
 local SmokeTab = Window:CreateTab("🌫️ Fumaça", 4483362458)
 SmokeTab:CreateSection("Ativação")
@@ -802,7 +1054,6 @@ ui.smokeColor1 = SmokeTab:CreateColorPicker({
       applySmokeSettings()
    end,
 })
-
 ui.smokeColor2 = SmokeTab:CreateColorPicker({
    Name = "Cor Final", Color = hexToColor3(smokeColor2Hex) or Color3.fromRGB(170, 170, 170), Flag = "SmokeColor2",
    Callback = function(Value)
@@ -898,23 +1149,6 @@ JumpTab:CreateButton({
 jumpKeyBtn = JumpTab:CreateButton({
    Name = "⌨️ Tecla Pulo: [" .. jumpKey.Name .. "]",
    Callback = function() isBindingKey = true bindingType = "jump" end,
-})
-
--- GRAVIDADE
-local GravityTab = Window:CreateTab("🌍 Gravidade", 4483362458)
-GravityTab:CreateSection("Controle")
-ui.gravitySlider = GravityTab:CreateSlider({
-   Name = "Valor da Gravidade", Range = {0, 1000}, Increment = 1, Suffix = "",
-   CurrentValue = math.clamp(ORIGINAL_GRAVITY, 0, 1000), Flag = "Gravity",
-   Callback = function(Value) currentGravity = Value workspace.Gravity = Value end,
-})
-GravityTab:CreateButton({
-   Name = "↩️ Restaurar Gravidade Original",
-   Callback = function()
-      currentGravity = ORIGINAL_GRAVITY
-      workspace.Gravity = ORIGINAL_GRAVITY
-      if ui.gravitySlider then ui.gravitySlider:Set(math.clamp(ORIGINAL_GRAVITY, 0, 1000)) end
-   end,
 })
 
 -- ADERÊNCIA
@@ -1075,8 +1309,8 @@ ui.menuScaleSlider = SettingsTab:CreateSlider({
             if rf then
                local main = rf:FindFirstChild("Main", true)
                if main and main:IsA("GuiObject") then
-                  main.Size = UDim2.new(0, math.floor(500 * Value), 0, math.floor(350 * Value))
-                  break
+                   main.Size = UDim2.new(0, math.floor(500 * Value), 0, math.floor(350 * Value))
+                   break
                end
             end
          end
@@ -1089,7 +1323,7 @@ local CreditsTab = Window:CreateTab("👑 Créditos", 4483362458)
 CreditsTab:CreateSection("Desenvolvedor")
 CreditsTab:CreateParagraph({
    Title = "Painel do Xandão",
-   Content = "Desenvolvido por Xandão\n\nVersão 1.6 — Uso público\nObrigado por utilizar!",
+   Content = "Desenvolvido por Xandão\n\nVersão 1.7 — Uso público\nObrigado por utilizar!",
 })
 
 -- ─────────────────────────────────────────────
@@ -1108,6 +1342,12 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
         elseif bindingType == "menu" then
             menuKey = input.KeyCode
             pcall(function() menuKeyBtn:Set("⌨️ Tecla Menu Extra: [" .. menuKey.Name .. "]") end)
+        elseif bindingType == "gearUp" then
+            autoGearShiftUpKey = input.KeyCode
+        elseif bindingType == "gearDown" then
+            autoGearShiftDownKey = input.KeyCode
+        elseif bindingType == "gearMode" then
+            autoGearModeKey = input.KeyCode
         end
         isBindingKey = false
         bindingType = nil
@@ -1122,6 +1362,5 @@ UserInputService.InputEnded:Connect(function(input)
     if input.KeyCode == nitroKey then stopBoost() end
 end)
 
-startGravityLock()
 startFOVLock()
 applyFOV(currentFOV)
